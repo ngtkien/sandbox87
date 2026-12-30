@@ -1,0 +1,145 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Display the SandBox87 layer without opening its keyboard or Vial interface."""
+import array
+import errno
+import os
+import sys
+import time
+
+import cairo
+import dbus
+import dbus.service
+from dbus.mainloop.glib import DBusGMainLoop
+from gi.repository import GLib
+
+ITEM = 'org.kde.StatusNotifierItem'
+WATCHER = 'org.kde.StatusNotifierWatcher'
+PATH = '/StatusNotifierItem'
+DEVICE = '/dev/sandbox87-layer'
+LAYERS = [('Base', 0xCBD5E1), ('Media', 0x83BFFF), ('Navigation', 0x75E4AF), ('F13–F24', 0xFFB56B)]
+
+
+def icon(layer):
+    size = 64
+    image = cairo.ImageSurface(cairo.FORMAT_ARGB32, size, size)
+    ctx = cairo.Context(image)
+    color = 0x969DA8 if layer is None else LAYERS[layer][1]
+    ctx.set_source_rgb(*(v / 255 for v in color.to_bytes(3, 'big')))
+    ctx.set_line_width(16)
+    ctx.set_line_join(cairo.LINE_JOIN_ROUND)
+    ctx.rectangle(8, 11, 48, 42)
+    ctx.stroke_preserve()
+    ctx.fill()
+    ctx.set_source_rgb(0.05, 0.08, 0.13)
+    ctx.select_font_face('DejaVu Sans', cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+    ctx.set_font_size(42)
+    text = '–' if layer is None else f'L{layer}'
+    x, y, w, h, _, _ = ctx.text_extents(text)
+    ctx.move_to(round((size - w) / 2 - x), round((size - h) / 2 - y))
+    ctx.show_text(text)
+    # Cairo uses native endian ARGB32; StatusNotifierItem uses network order.
+    pixels = array.array('I')
+    pixels.frombytes(image.get_data())
+    if sys.byteorder == 'little':
+        pixels.byteswap()
+    return dbus.Array([(size, size, dbus.ByteArray(pixels.tobytes()))], signature='(iiay)')
+
+
+class Indicator(dbus.service.Object):
+    def __init__(self, bus):
+        super().__init__(bus, PATH)
+        self.bus = bus
+        self.icons = {n: icon(n) for n in [None, *range(len(LAYERS))]}
+        self.layer = None
+        self.fd = None
+        self.last_seen = 0
+        bus.watch_name_owner(WATCHER, self.register)
+        self.tick()
+        GLib.timeout_add_seconds(1, self.tick)
+
+    def register(self, owner):
+        if owner:
+            # Do not block the tray while it fetches the initial icon properties.
+            self.bus.call_async(owner, '/StatusNotifierWatcher', WATCHER,
+                                'RegisterStatusNotifierItem', 's', (PATH,), None,
+                                lambda err: print(err, file=sys.stderr))
+
+    @dbus.service.method(dbus.PROPERTIES_IFACE, in_signature='s', out_signature='a{sv}')
+    def GetAll(self, interface):
+        if interface not in ('', ITEM):
+            return {}
+        name = 'Offline' if self.layer is None else f'L{self.layer} · {LAYERS[self.layer][0]}'
+        title = f'SandBox87 — {name}'
+        empty = dbus.Array([], signature='(iiay)')
+        return {'Category': 'Hardware', 'Id': 'sandbox87-layer', 'Title': title,
+                'Status': 'Active', 'WindowId': dbus.Int32(0), 'IconName': '',
+                'IconPixmap': self.icons[self.layer], 'ItemIsMenu': False,
+                'Menu': dbus.ObjectPath('/NO_DBUSMENU'),
+                'ToolTip': dbus.Struct(('', empty, title, ''), signature='sa(iiay)ss')}
+
+    @dbus.service.method(dbus.PROPERTIES_IFACE, in_signature='ss', out_signature='v')
+    def Get(self, interface, prop):
+        values = self.GetAll(interface)
+        if prop not in values:
+            raise dbus.exceptions.DBusException('Unknown property', name='org.freedesktop.DBus.Error.UnknownProperty')
+        return values[prop]
+
+    @dbus.service.signal(ITEM)
+    def NewIcon(self):
+        """The host should fetch IconPixmap again."""
+
+    @dbus.service.signal(ITEM)
+    def NewToolTip(self):
+        """The host should fetch ToolTip again."""
+
+    @dbus.service.signal(ITEM)
+    def NewTitle(self):
+        """The host should fetch Title again."""
+
+    def update(self, layer):
+        if layer != self.layer:
+            self.layer = layer
+            self.NewIcon()
+            self.NewTitle()
+            self.NewToolTip()
+
+    def tick(self):
+        if self.fd is None:
+            try:
+                self.fd = os.open(DEVICE, os.O_RDONLY | os.O_NONBLOCK)
+            except OSError as err:
+                if err.errno not in (errno.ENOENT, errno.ENODEV, errno.EACCES):
+                    raise
+                return True
+            GLib.io_add_watch(self.fd, GLib.PRIORITY_DEFAULT,
+                              GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, self.read_report)
+        if time.monotonic() - self.last_seen > 3:
+            self.update(None)
+        return True
+
+    def read_report(self, fd, events):
+        if not events & (GLib.IO_HUP | GLib.IO_ERR):
+            try:
+                data = os.read(fd, 32)
+            except BlockingIOError:
+                return True
+            except OSError as err:
+                if err.errno not in (errno.ENODEV, errno.EIO):
+                    raise
+            else:
+                if data:
+                    if len(data) == 32 and data[:5] == b'SB87\x01' and data[5] < len(LAYERS):
+                        self.last_seen = time.monotonic()
+                        self.update(data[5])
+                    return True
+        os.close(fd)
+        self.fd = None
+        self.update(None)
+        return False
+
+
+if __name__ == '__main__':
+    DBusGMainLoop(set_as_default=True)
+    indicator = Indicator(dbus.SessionBus())
+    GLib.MainLoop().run()

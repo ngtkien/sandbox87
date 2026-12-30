@@ -1,0 +1,1 @@
+SUBSYSTEM=="hidraw", ENV{ID_VENDOR_ID}=="de29", ENV{ID_MODEL_ID}=="7335", ENV{ID_USB_INTERFACE_NUM}=="03", ENV{ID_SERIAL_SHORT}=="vial:f64c2b3c", TAG+="uaccess", SYMLINK+="sandbox87-layer"

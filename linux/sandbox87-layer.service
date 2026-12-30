@@ -1,0 +1,14 @@
+[Unit]
+Description=SandBox87 active layer tray indicator
+PartOf=graphical-session.target
+
+[Service]
+ExecStart=/usr/bin/python3 -I %h/.local/bin/sandbox87-layer
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+UMask=0077
+
+[Install]
+WantedBy=graphical-session.target
